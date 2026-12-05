@@ -8,11 +8,15 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SSH="ssh -i $KEY -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=10"
 REPOS="RG_Gateway RG_Auth RG_User_Service RG_Chat RG_LLM_Service RG_Memory RG_Billing RG_Notifications RG_Agent_Engine RG_agent_architect RG_UnifiedLLMClient RG_Users_Invarients_SIM RG_Internal_Invarients_SIM"
 
+# Ship committed code only (HEAD), never uncommitted edits in the working tree: several sessions
+# work in these folders, and half-finished changes must not reach production by accident.
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
 for repo in $REPOS; do
-  rsync -az --delete -e "$SSH" \
-    --exclude .git --exclude node_modules --exclude __pycache__ --exclude .venv --exclude venv \
-    --exclude '.env*' --exclude '*.pyc' --exclude .pytest_cache \
-    "$ROOT/$repo/" "$HOST:/home/deploy/$repo/"
+  dirty=$(git -C "$ROOT/$repo" status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+  [ "$dirty" != 0 ] && echo "note: $repo has $dirty uncommitted change(s); deploying HEAD $(git -C "$ROOT/$repo" rev-parse --short HEAD) without them"
+  mkdir -p "$STAGE/$repo"
+  git -C "$ROOT/$repo" archive HEAD | tar -x -C "$STAGE/$repo"
+  rsync -az --delete -e "$SSH" --exclude '.env*' "$STAGE/$repo/" "$HOST:/home/deploy/$repo/"
 done
 rsync -az -e "$SSH" --exclude .env "$ROOT/RG_core/slim/" "$HOST:/home/deploy/RG_core/slim/"
 
