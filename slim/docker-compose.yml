@@ -200,6 +200,37 @@ services:
       - /home/deploy/RG_UnifiedLLMClient/src/rg_llm:/app/rg_llm:ro
     depends_on: *db_ready
 
+  # Hash Sphere / State Physics (user-facing invariants; no database)
+  rg_users_invarients_sim:
+    <<: *service
+    build: /home/deploy/RG_Users_Invarients_SIM
+    environment:
+      REDIS_URL: redis://shared_redis:6379/0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    depends_on:
+      shared_redis:
+        condition: service_healthy
+
+  # RARA: platform governance agent (admin-only through the gateway; works on its own container files)
+  rg_internal_invarients_sim:
+    <<: *service
+    build: /home/deploy/RG_Internal_Invarients_SIM
+    environment:
+      REDIS_URL: redis://shared_redis:6379/0
+      HASH_SPHERE_URL: http://rg_users_invarients_sim:8091
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8093/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    depends_on:
+      shared_redis:
+        condition: service_healthy
+
   caddy:
     image: caddy:2.8-alpine
     restart: unless-stopped
