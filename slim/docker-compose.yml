@@ -1,0 +1,225 @@
+# ResonantGenesis slim core: the services behind chat, agents, memory and billing.
+# Run from this directory on the server: docker compose up -d --build
+# Code lives in /home/deploy/<repo>; secrets in ../.env.production; DB_PASSWORD and API_DOMAIN in ./.env
+
+x-service: &service
+  env_file: ../.env.production
+  networks: [app-network]
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+
+x-db-ready: &db_ready
+  postgres:
+    condition: service_healthy
+  shared_redis:
+    condition: service_healthy
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: resonant
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: resonant
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    networks:
+      app-network:
+        aliases: [memory_postgres]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U resonant -d resonant"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  shared_redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes: [redis_data:/data]
+    networks: [app-network]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  gateway:
+    <<: *service
+    build: /home/deploy/RG_Gateway
+    environment:
+      REDIS_URL: redis://shared_redis:6379/0
+      GATEWAY_AUTH_URL: http://auth_service:8000
+      GATEWAY_CHAT_URL: http://chat_service:8000
+      GATEWAY_LLM_URL: http://llm_service:8000
+      GATEWAY_BILLING_URL: http://billing_service:8000
+      GATEWAY_MEMORY_URL: http://memory_service:8000
+      GATEWAY_USER_URL: http://user_service:8000
+      GATEWAY_NOTIFICATION_URL: http://notification_service:8000
+      GATEWAY_AGENT_ENGINE_URL: http://agent_engine_service:8000
+    depends_on: *db_ready
+
+  auth_service:
+    <<: *service
+    build: /home/deploy/RG_Auth
+    environment:
+      DATABASE_URL: ${AUTH_DATABASE_URL}
+      AUTH_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+    depends_on: *db_ready
+
+  user_service:
+    <<: *service
+    build: /home/deploy/RG_User_Service
+    environment:
+      DATABASE_URL: ${USER_DATABASE_URL}
+      USER_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+    depends_on: *db_ready
+
+  chat_service:
+    <<: *service
+    build: /home/deploy/RG_Chat
+    environment:
+      DATABASE_URL: ${CHAT_DATABASE_URL}
+      CHAT_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+      LLM_SERVICE_URL: http://llm_service:8000
+      MEMORY_SERVICE_URL: http://memory_service:8000
+      AUTH_SERVICE_URL: http://auth_service:8000
+      AGENT_ENGINE_URL: http://agent_engine_service:8000
+      AGENT_ARCHITECT_URL: http://agent_architect:8000
+      BILLING_SERVICE_URL: http://billing_service:8000
+      NOTIFICATION_SERVICE_URL: http://notification_service:8000
+      PYTHONPATH: /app
+    volumes:
+      - /home/deploy/RG_UnifiedLLMClient/src/rg_llm:/app/rg_llm:ro
+    depends_on: *db_ready
+
+  llm_service:
+    <<: *service
+    build: /home/deploy/RG_LLM_Service
+    environment:
+      REDIS_URL: redis://shared_redis:6379/0
+      AUTH_SERVICE_URL: http://auth_service:8000
+      PYTHONPATH: /app
+    volumes:
+      - /home/deploy/RG_UnifiedLLMClient/src/rg_llm:/app/rg_llm:ro
+    depends_on: *db_ready
+
+  memory_service:
+    <<: *service
+    build: /home/deploy/RG_Memory
+    environment:
+      MEMORY_DATABASE_URL: ${MEMORY_DATABASE_URL}
+      REDIS_URL: redis://shared_redis:6379/0
+    depends_on: *db_ready
+
+  billing_service:
+    <<: *service
+    build: /home/deploy/RG_Billing
+    environment:
+      DATABASE_URL: ${BILLING_DATABASE_URL}
+      BILLING_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+      AUTH_SERVICE_URL: http://auth_service:8000
+    depends_on: *db_ready
+
+  notification_service:
+    <<: *service
+    build: /home/deploy/RG_Notifications
+    environment:
+      DATABASE_URL: ${NOTIFICATION_DATABASE_URL}
+      NOTIFICATION_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+    depends_on: *db_ready
+
+  agent_engine_service:
+    <<: *service
+    build: /home/deploy/RG_Agent_Engine
+    environment:
+      DATABASE_URL: ${AGENT_DATABASE_URL}
+      AGENT_ENGINE_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+      LLM_SERVICE_URL: http://llm_service:8000
+      MEMORY_SERVICE_URL: http://memory_service:8000
+      AUTH_SERVICE_URL: http://auth_service:8000
+      BILLING_SERVICE_URL: http://billing_service:8000
+      NOTIFICATION_SERVICE_URL: http://notification_service:8000
+      GATEWAY_URL: http://gateway:8000
+      AGENT_ENGINE_DOCKER_PER_RUN_SANDBOX_ENABLED: "false"
+      AGENT_ENGINE_ENABLE_SCHEDULER: "true"
+      AGENT_ENGINE_ENABLE_TASK_QUEUE: "true"
+      AGENT_ENGINE_ENABLE_AUTONOMOUS_DAEMON: "true"
+      PYTHONPATH: /app
+    volumes:
+      - build_projects:/opt/resonant/user_workspaces
+      - /home/deploy/RG_UnifiedLLMClient/src/rg_llm:/app/rg_llm:ro
+    depends_on: *db_ready
+
+  agent_engine_celery_worker:
+    <<: *service
+    build: /home/deploy/RG_Agent_Engine
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=4",
+              "-Q", "default,agents,agents.high,agents.low,scheduled"]
+    healthcheck:
+      disable: true
+    environment:
+      DATABASE_URL: ${AGENT_DATABASE_URL}
+      AGENT_ENGINE_DB_POOL_CLASS: "null"
+      REDIS_URL: redis://shared_redis:6379/0
+      LLM_SERVICE_URL: http://llm_service:8000
+      MEMORY_SERVICE_URL: http://memory_service:8000
+      AUTH_SERVICE_URL: http://auth_service:8000
+      BILLING_SERVICE_URL: http://billing_service:8000
+      PYTHONPATH: /app
+    volumes:
+      - build_projects:/opt/resonant/user_workspaces
+      - /home/deploy/RG_UnifiedLLMClient/src/rg_llm:/app/rg_llm:ro
+    depends_on:
+      agent_engine_service:
+        condition: service_started
+
+  agent_architect:
+    <<: *service
+    build: /home/deploy/RG_agent_architect
+    environment:
+      AGENT_ENGINE_URL: http://agent_engine_service:8000
+      MEMORY_SERVICE_URL: http://memory_service:8000
+      LLM_SERVICE_URL: http://llm_service:8000
+      BILLING_SERVICE_URL: http://billing_service:8000
+      AUTH_SERVICE_URL: http://auth_service:8000
+      PYTHONPATH: /app
+    volumes:
+      - /home/deploy/RG_UnifiedLLMClient/src/rg_llm:/app/rg_llm:ro
+    depends_on: *db_ready
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in .env}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [app-network]
+    depends_on: [gateway]
+
+volumes:
+  pg_data:
+  redis_data:
+  build_projects:
+  caddy_data:
+  caddy_config:
+
+networks:
+  app-network:
+    driver: bridge
