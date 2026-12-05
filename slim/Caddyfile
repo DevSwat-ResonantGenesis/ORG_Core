@@ -3,7 +3,15 @@
 	request_body {
 		max_size 25MB
 	}
-	reverse_proxy gateway:8000 {
-		flush_interval -1
+	# MCP server for external agents (own auth: RG API keys)
+	handle /mcp* {
+		reverse_proxy memory_mcp:8000 {
+			flush_interval -1
+		}
+	}
+	handle {
+		reverse_proxy gateway:8000 {
+			flush_interval -1
+		}
 	}
 }
