@@ -121,6 +121,22 @@ services:
       REDIS_URL: redis://shared_redis:6379/0
     depends_on: *db_ready
 
+  # Benchmark-only memory service: same image, separate database (resonant_memory_bench), chain off,
+  # not routed by Caddy. Start with `--profile bench`; never part of a normal deploy.
+  memory_bench:
+    <<: *service
+    build: /home/deploy/RG_Memory
+    profiles: [bench]
+    restart: "no"
+    mem_limit: 2g
+    environment:
+      MEMORY_DATABASE_URL: ${MEMORY_BENCH_DATABASE_URL:-}
+      REDIS_URL: redis://shared_redis:6379/1
+      MEMORY_DSID_SEED: ""
+      MEMORY_CHAIN_SECRET: ""
+      MEMORY_FACT_EXTRACTION_MODEL: ${MEMORY_BENCH_FACT_MODEL:-gpt-4o-mini}
+    depends_on: *db_ready
+
   billing_service:
     <<: *service
     build: /home/deploy/RG_Billing
