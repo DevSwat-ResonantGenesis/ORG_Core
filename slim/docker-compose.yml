@@ -256,6 +256,7 @@ services:
     environment:
       MEMORY_SERVICE_URL: http://memory_service:8000
       AUTH_SERVICE_URL: http://auth_service:8000
+      CHAT_SERVICE_URL: http://chat_service:8000
     networks: [app-network]
     restart: unless-stopped
 
