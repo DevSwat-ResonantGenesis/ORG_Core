@@ -6,7 +6,7 @@ HOST=${RG_HOST:?set RG_HOST, e.g. root@134.199.138.56}
 KEY=${RG_SSH_KEY:-$HOME/.ssh/id_ed25519}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SSH="ssh -i $KEY -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=10"
-REPOS="RG_Gateway RG_Auth RG_User_Service RG_Chat RG_LLM_Service RG_Memory RG_Billing RG_Notifications RG_Agent_Engine RG_agent_architect RG_UnifiedLLMClient RG_Users_Invarients_SIM RG_Internal_Invarients_SIM"
+REPOS="RG_Gateway RG_Auth RG_User_Service RG_Chat RG_LLM_Service RG_Memory RG_Billing RG_Notifications RG_Agent_Engine RG_agent_architect RG_UnifiedLLMClient RG_Users_Invarients_SIM RG_Internal_Invarients_SIM DSID_Protocol"
 
 # Ship committed code only (HEAD), never uncommitted edits in the working tree: several sessions
 # work in these folders, and half-finished changes must not reach production by accident.

@@ -260,6 +260,25 @@ services:
     networks: [app-network]
     restart: unless-stopped
 
+  # Independent DSID-P witness: cosigns log.dsid.dev-swat.com checkpoints only if they extend what it saw.
+  # Runs on this box, not the log's droplet, so the log operator alone cannot fake its history.
+  dsid_witness:
+    build:
+      context: /home/deploy/DSID_Protocol/python
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        COPY . /src
+        RUN pip install --no-cache-dir /src && mkdir /data && chown nobody /data
+        USER nobody
+    command: ["dsid-witness", "--log", "https://log.dsid.dev-swat.com",
+              "--trusted-log", "dsid:z6MkgCo2sJcG1HKwNrGArqyLwAbYCiy6kroZQcYFghZNmyy2",
+              "--key", "/data/witness.key", "--state", "/data/witness-state.json", "--interval", "300"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - dsid_witness:/data
+    restart: unless-stopped
+
   caddy:
     image: caddy:2.8-alpine
     restart: unless-stopped
@@ -274,6 +293,7 @@ services:
     depends_on: [gateway]
 
 volumes:
+  dsid_witness:
   pg_data:
   redis_data:
   build_projects:
