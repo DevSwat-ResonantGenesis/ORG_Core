@@ -133,7 +133,19 @@ async def _act(s: Dict[str, Any], a: Dict[str, Any], driver: str) -> Dict[str, A
     except Exception:
         pass
     await asyncio.sleep(0.4)
-    info = await page.evaluate(READ_JS)
+    info = None
+    for _ in range(6):   # a click may start a navigation: read the new page once it's there
+        try:
+            page = s["page"]
+            await page.wait_for_load_state("domcontentloaded", timeout=8000)
+            info = await page.evaluate(READ_JS)
+            break
+        except Exception as e:
+            if "context was destroyed" not in str(e) and "navigat" not in str(e).lower():
+                raise
+            await asyncio.sleep(0.7)
+    if info is None:
+        info = {"url": s["page"].url, "title": "", "text": "", "elements": []}
     s["elements"] = info["elements"]
     out: Dict[str, Any] = {"url": info["url"], "title": info["title"], "driver": driver}
     if act in ("read", "open"):
@@ -141,7 +153,7 @@ async def _act(s: Dict[str, Any], a: Dict[str, Any], driver: str) -> Dict[str, A
     else:
         out["elements"] = info["elements"][:40]
     if act == "screenshot" or a.get("screenshot"):
-        out["screenshot"] = base64.b64encode(await _shot(page, 60)).decode()
+        out["screenshot"] = base64.b64encode(await _shot(s["page"], 60)).decode()
     return out
 
 
