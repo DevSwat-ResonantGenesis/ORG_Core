@@ -40,6 +40,19 @@ READ_JS = r"""() => {
 }"""
 
 
+async def _shot(page, quality: int) -> bytes:
+    """A frame of the page. Plain CDP capture (Playwright's screenshot waits for web fonts and can hang)."""
+    cdp = await page.context.new_cdp_session(page)
+    try:
+        r = await asyncio.wait_for(cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": quality}), timeout=10)
+        return base64.b64decode(r["data"])
+    finally:
+        try:
+            await cdp.detach()
+        except Exception:
+            pass
+
+
 def _check(user: str, key: str) -> str:
     if KEY and key != KEY:
         raise HTTPException(status_code=401, detail="internal key required")
@@ -128,7 +141,7 @@ async def _act(s: Dict[str, Any], a: Dict[str, Any], driver: str) -> Dict[str, A
     else:
         out["elements"] = info["elements"][:40]
     if act == "screenshot" or a.get("screenshot"):
-        out["screenshot"] = base64.b64encode(await page.screenshot(type="jpeg", quality=60)).decode()
+        out["screenshot"] = base64.b64encode(await _shot(page, 60)).decode()
     return out
 
 
@@ -173,7 +186,7 @@ async def stream(ws: WebSocket):
     async def frames():
         while True:
             try:
-                img = await s["page"].screenshot(type="jpeg", quality=55)
+                img = await _shot(s["page"], 55)
                 await ws.send_json({"type": "frame", "data": base64.b64encode(img).decode(), "url": s["page"].url,
                                     "title": await s["page"].title(), "driver": s["driver"], "w": VIEW["width"], "h": VIEW["height"]})
                 s["last"] = time.time()
