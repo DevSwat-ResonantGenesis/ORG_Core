@@ -292,7 +292,25 @@ services:
     networks: [app-network]
     depends_on: [gateway]
 
+  # Code analysis (AST graph, governance, comparison) for the Code Visualizer and the agents' code_visualizer_* tools.
+  rg_ast_analysis:
+    <<: *service
+    build: /home/deploy/RG_AST_analysis
+    environment:
+      DATABASE_URL: postgresql://resonant:${DB_PASSWORD}@postgres:5432/resonant_ast
+      CODE_VISUALIZER_DATABASE_URL: postgresql://resonant:${DB_PASSWORD}@postgres:5432/resonant_ast
+      MEMORY_DATABASE_URL: postgresql://resonant:${DB_PASSWORD}@postgres:5432/resonant_ast
+      CODE_VISUALIZER_CACHE_DIR: /cache
+      REDIS_URL: redis://shared_redis:6379/0
+      LLM_SERVICE_URL: http://llm_service:8000
+      MEMORY_SERVICE_URL: http://memory_service:8000
+      BILLING_SERVICE_URL: http://billing_service:8000
+    volumes:
+      - ast_cache:/cache
+    depends_on: *db_ready
+
 volumes:
+  ast_cache:
   dsid_witness:
   pg_data:
   redis_data:
