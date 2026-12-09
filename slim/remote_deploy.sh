@@ -18,7 +18,7 @@ bootstrap auth_service app.db app.db app.models app.audit
 bootstrap billing_service app.db app.db app.models
 bootstrap user_service app.db app.db app.models
 bootstrap chat_service app.db app.db app.models
-bootstrap memory_service app.db app.db app.models
+bootstrap memory_service app.db app.db app.models app.vault_routes
 bootstrap notification_service app.db app.models app.models
 bootstrap agent_engine_service app.db app.db app.models app.models_autonomy app.models_schedule app.agent_resources app.temporal_planner app.dsid_identity
 echo "== schema check"

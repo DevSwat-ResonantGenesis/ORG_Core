@@ -119,6 +119,9 @@ services:
     environment:
       MEMORY_DATABASE_URL: ${MEMORY_DATABASE_URL}
       REDIS_URL: redis://shared_redis:6379/0
+      VAULT_DIR: /data/vault
+    volumes:
+      - vault_data:/data/vault     # the personal vault's original files (encrypted)
     depends_on: *db_ready
 
   # Benchmark-only memory service: same image, separate database (resonant_memory_bench), chain off,
@@ -311,6 +314,7 @@ services:
 
 volumes:
   ast_cache:
+  vault_data:
   dsid_witness:
   pg_data:
   redis_data:
