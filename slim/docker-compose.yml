@@ -138,6 +138,7 @@ services:
       MEMORY_DSID_SEED: ""
       MEMORY_CHAIN_SECRET: ""
       MEMORY_FACT_EXTRACTION_MODEL: ${MEMORY_BENCH_FACT_MODEL:-gpt-4o-mini}
+      MEMORY_CARETAKER: "0"          # no nightly tidying of benchmark users
     depends_on: *db_ready
 
   billing_service:
