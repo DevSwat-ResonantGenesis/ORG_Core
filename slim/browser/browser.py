@@ -10,6 +10,8 @@ read pages, click, type, fill forms) and that the user watches live and can take
 from __future__ import annotations
 
 import asyncio
+import re
+from urllib.parse import urlparse
 import base64
 import os
 import time
@@ -22,6 +24,7 @@ from playwright.async_api import async_playwright
 app = FastAPI(title="RG cloud browser")
 ALLOWED = {u.strip() for u in (os.getenv("PREVIEW_USERS") or "").split(",") if u.strip()}
 KEY = os.getenv("INTERNAL_SERVICE_KEY") or os.getenv("AUTH_INTERNAL_SERVICE_KEY", "")
+MEMORY_URL = os.getenv("MEMORY_SERVICE_URL", "http://memory_service:8000")
 DATA = os.getenv("BROWSER_DATA", "/data/browser")
 IDLE = 900
 VIEW = {"width": 1280, "height": 800}
@@ -34,7 +37,8 @@ READ_JS = r"""() => {
     .filter(e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
                    return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && r.bottom > 0 && r.top < innerHeight; })
     .slice(0, 120).map((e, i) => { const r = e.getBoundingClientRect();
-      const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.placeholder || e.name || e.title || '').trim().slice(0, 80);
+      const secret = e.type === 'password' || e.hasAttribute('data-rg-login');
+      const label = (e.getAttribute('aria-label') || e.innerText || (secret ? '' : e.value) || e.placeholder || e.name || e.title || '').trim().slice(0, 80);
       return {i, tag: e.tagName.toLowerCase(), type: e.type || '', label, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}; });
   return {url: location.href, title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 12000), elements: els};
 }"""
@@ -73,6 +77,8 @@ async def _session(user: str) -> Dict[str, Any]:
         ctx = await _pw.chromium.launch_persistent_context(
             f"{DATA}/{user}", headless=True, viewport=VIEW, locale="en-US",
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
+        # nothing driven in this browser may reach the platform's keychain or vault (even if the user is signed in here)
+        await ctx.route(re.compile(r".*/memory/(keychain|vault)(/|$|\?).*"), lambda route: route.abort())
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         s = {"ctx": ctx, "page": page, "last": time.time(), "driver": "nobody", "elements": []}
         ctx.on("page", lambda p: s.update(page=p))      # a link that opens a new tab: follow it
@@ -172,6 +178,69 @@ async def act(request: Request, payload: Dict[str, Any] = Body(...)):
         raise
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"{type(e).__name__}: {str(e)[:300]}")
+
+
+FIND_LOGIN_JS = r"""() => {
+  const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+                     return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && !e.disabled; };
+  const ins = [...document.querySelectorAll('input')].filter(vis);
+  const pw = ins.find(e => e.type === 'password');
+  const userTypes = ['text', 'email', 'tel', ''];
+  let user = ins.find(e => /username|email/.test(e.autocomplete || '') && userTypes.includes(e.type));
+  if (!user) {
+    const cands = ins.filter(e => userTypes.includes(e.type) && !/search/i.test(e.name + e.id + e.placeholder));
+    if (pw) { const before = cands.filter(e => e.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING); user = before[before.length - 1]; }
+    else user = cands.find(e => /user|mail|login|phone|account/i.test(e.name + e.id + e.placeholder + (e.getAttribute('aria-label') || ''))) || (cands.length === 1 ? cands[0] : undefined);
+  }
+  const mark = (e, k) => { if (e) e.setAttribute('data-rg-login', k); return !!e; };
+  document.querySelectorAll('[data-rg-login]').forEach(e => e.removeAttribute('data-rg-login'));
+  return {user: mark(user, 'user'), password: mark(pw, 'password')};
+}"""
+
+
+@app.post("/browser/fill_login")
+async def fill_login(request: Request, payload: Dict[str, Any] = Body(...)):
+    """Type a keychain login into the current page. The secret comes straight from the memory service and is never
+    returned, logged or shown to the agent; memory only releases it for a granted agent on the login's own site."""
+    user = _check(request.headers.get("x-user-id", ""), request.headers.get("x-internal-service-key", ""))
+    s = await _session(user)
+    page = s["page"]
+    host = (urlparse(page.url).hostname or "").lower()
+    import httpx
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.post(f"{MEMORY_URL}/memory/keychain/internal/use",
+                         headers={"x-user-id": user, "x-internal-service-key": KEY},
+                         json={"agent_id": str(payload.get("agent_id") or ""), "item_id": str(payload.get("item_id") or ""),
+                               "purpose": "login", "host": host})
+    if r.status_code != 200:
+        try:
+            detail = r.json().get("detail")
+        except Exception:
+            detail = r.text[:200]
+        raise HTTPException(status_code=r.status_code, detail=detail)
+    cred = r.json()
+    found = await page.evaluate(FIND_LOGIN_JS)
+    filled = []
+    try:
+        if found.get("user") and cred.get("username"):
+            await page.fill('[data-rg-login="user"]', cred["username"], timeout=8000)
+            filled.append("username")
+        if found.get("password"):
+            await page.fill('[data-rg-login="password"]', cred["password"], timeout=8000)
+            filled.append("password")
+    finally:
+        cred = None
+    s["driver"], s["last"] = str(payload.get("driver") or "agent"), time.time()
+    if not filled:
+        return {"filled": [], "url": page.url, "note": "no login fields on this page; open the sign-in page first"}
+    if payload.get("submit") and "password" in filled:
+        await page.press('[data-rg-login="password"]', "Enter")
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except Exception:
+            pass
+    note = None if "password" in filled else "only the username was on this page: continue to the next step, then log in again"
+    return {"filled": filled, "url": s["page"].url, "submitted": bool(payload.get("submit") and "password" in filled), "note": note}
 
 
 @app.get("/browser/state")
