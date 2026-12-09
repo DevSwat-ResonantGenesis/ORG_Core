@@ -312,8 +312,20 @@ services:
       - ast_cache:/cache
     depends_on: *db_ready
 
+  # Cloud browser (preview users only): a real Chrome per user that Resonant and agents drive and the user watches live.
+  rg_browser:
+    <<: *service
+    build: /home/deploy/RG_core/slim/browser
+    environment:
+      BROWSER_DATA: /data/browser
+    volumes:
+      - browser_data:/data/browser
+    shm_size: "1gb"
+    mem_limit: 1600m
+
 volumes:
   ast_cache:
+  browser_data:
   vault_data:
   dsid_witness:
   pg_data:

@@ -1,0 +1,226 @@
+"""RG cloud browser: a real Chrome on the server, one per user, that Resonant and the user's agents drive (open sites,
+read pages, click, type, fill forms) and that the user watches live and can take over at any moment.
+
+- Each user has a persistent profile (/data/browser/<user>), so logins made once stay (the user logs in themselves).
+- Only users in PREVIEW_USERS may use it; every call carries the user's id from the gateway/internal services and the
+  internal service key.
+- A browser closes after 15 idle minutes; its profile (cookies) stays for next time.
+- Who is driving (agent or user) is tracked and shown in the live view.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import time
+from typing import Any, Dict, Optional
+
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import Response
+from playwright.async_api import async_playwright
+
+app = FastAPI(title="RG cloud browser")
+ALLOWED = {u.strip() for u in (os.getenv("PREVIEW_USERS") or "").split(",") if u.strip()}
+KEY = os.getenv("INTERNAL_SERVICE_KEY") or os.getenv("AUTH_INTERNAL_SERVICE_KEY", "")
+DATA = os.getenv("BROWSER_DATA", "/data/browser")
+IDLE = 900
+VIEW = {"width": 1280, "height": 800}
+_pw = None
+_sessions: Dict[str, Dict[str, Any]] = {}
+_lock = asyncio.Lock()
+
+READ_JS = r"""() => {
+  const els = [...document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link],[contenteditable=true]')]
+    .filter(e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+                   return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && r.bottom > 0 && r.top < innerHeight; })
+    .slice(0, 120).map((e, i) => { const r = e.getBoundingClientRect();
+      const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.placeholder || e.name || e.title || '').trim().slice(0, 80);
+      return {i, tag: e.tagName.toLowerCase(), type: e.type || '', label, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}; });
+  return {url: location.href, title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 12000), elements: els};
+}"""
+
+
+def _check(user: str, key: str) -> str:
+    if KEY and key != KEY:
+        raise HTTPException(status_code=401, detail="internal key required")
+    if not user or (ALLOWED and user not in ALLOWED):
+        raise HTTPException(status_code=403, detail="the cloud browser is not enabled for this account")
+    return user
+
+
+async def _session(user: str) -> Dict[str, Any]:
+    global _pw
+    async with _lock:
+        s = _sessions.get(user)
+        if s:
+            s["last"] = time.time()
+            return s
+        if _pw is None:
+            _pw = await async_playwright().start()
+        ctx = await _pw.chromium.launch_persistent_context(
+            f"{DATA}/{user}", headless=True, viewport=VIEW, locale="en-US",
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        s = {"ctx": ctx, "page": page, "last": time.time(), "driver": "nobody", "elements": []}
+        ctx.on("page", lambda p: s.update(page=p))      # a link that opens a new tab: follow it
+        _sessions[user] = s
+        return s
+
+
+async def _act(s: Dict[str, Any], a: Dict[str, Any], driver: str) -> Dict[str, Any]:
+    page = s["page"]
+    s["driver"], s["last"] = driver, time.time()
+    act = a.get("action")
+    if act == "open":
+        url = str(a.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    elif act == "click":
+        if a.get("index") is not None:
+            el = next((e for e in s.get("elements") or [] if e["i"] == int(a["index"])), None)
+            if not el:
+                raise HTTPException(status_code=422, detail="no element with that index; read the page again")
+            await page.mouse.click(el["x"], el["y"])
+        elif a.get("text"):
+            await page.get_by_text(str(a["text"]), exact=False).first.click(timeout=10000)
+        elif a.get("selector"):
+            await page.click(str(a["selector"]), timeout=10000)
+        else:
+            await page.mouse.click(float(a.get("x", 0)), float(a.get("y", 0)))
+    elif act == "fill":
+        value = str(a.get("value") or "")
+        if a.get("index") is not None:
+            el = next((e for e in s.get("elements") or [] if e["i"] == int(a["index"])), None)
+            if not el:
+                raise HTTPException(status_code=422, detail="no element with that index; read the page again")
+            await page.mouse.click(el["x"], el["y"])
+            await page.keyboard.press("Control+A")
+            await page.keyboard.type(value, delay=15)
+        elif a.get("label"):
+            await page.get_by_label(str(a["label"]), exact=False).first.fill(value, timeout=10000)
+        else:
+            await page.fill(str(a.get("selector")), value, timeout=10000)
+    elif act == "type":
+        await page.keyboard.type(str(a.get("text") or ""), delay=15)
+    elif act == "press":
+        await page.keyboard.press(str(a.get("key") or "Enter"))
+    elif act == "scroll":
+        await page.mouse.wheel(0, float(a.get("dy", 600)))
+    elif act == "back":
+        await page.go_back(timeout=20000)
+    elif act == "forward":
+        await page.go_forward(timeout=20000)
+    elif act == "reload":
+        await page.reload(timeout=30000)
+    elif act not in ("read", "screenshot"):
+        raise HTTPException(status_code=422, detail="unknown action")
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=8000)
+    except Exception:
+        pass
+    await asyncio.sleep(0.4)
+    info = await page.evaluate(READ_JS)
+    s["elements"] = info["elements"]
+    out: Dict[str, Any] = {"url": info["url"], "title": info["title"], "driver": driver}
+    if act in ("read", "open"):
+        out.update(text=info["text"], elements=info["elements"])
+    else:
+        out["elements"] = info["elements"][:40]
+    if act == "screenshot" or a.get("screenshot"):
+        out["screenshot"] = base64.b64encode(await page.screenshot(type="jpeg", quality=60)).decode()
+    return out
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "sessions": len(_sessions)}
+
+
+@app.post("/browser/act")
+async def act(request: Request, payload: Dict[str, Any] = Body(...)):
+    user = _check(request.headers.get("x-user-id", ""), request.headers.get("x-internal-service-key", ""))
+    s = await _session(user)
+    try:
+        return await _act(s, payload, str(payload.get("driver") or "agent"))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"{type(e).__name__}: {str(e)[:300]}")
+
+
+@app.get("/browser/state")
+async def state(request: Request):
+    user = _check(request.headers.get("x-user-id", ""), request.headers.get("x-internal-service-key", ""))
+    s = _sessions.get(user)
+    if not s:
+        return {"open": False}
+    return {"open": True, "url": s["page"].url, "driver": s["driver"], "idle_seconds": int(time.time() - s["last"])}
+
+
+@app.websocket("/browser/stream")
+async def stream(ws: WebSocket):
+    """Live view: frames out (~3 per second), the user's mouse and keyboard in (the user takes over)."""
+    await ws.accept()
+    try:
+        user = _check(ws.query_params.get("user", ""), ws.query_params.get("key", ""))
+    except HTTPException as e:
+        await ws.send_json({"type": "error", "error": e.detail})
+        await ws.close(code=4003)
+        return
+    s = await _session(user)
+
+    async def frames():
+        while True:
+            try:
+                img = await s["page"].screenshot(type="jpeg", quality=55)
+                await ws.send_json({"type": "frame", "data": base64.b64encode(img).decode(), "url": s["page"].url,
+                                    "title": await s["page"].title(), "driver": s["driver"], "w": VIEW["width"], "h": VIEW["height"]})
+                s["last"] = time.time()
+            except Exception:
+                return
+            await asyncio.sleep(0.33)
+
+    task = asyncio.create_task(frames())
+    try:
+        while True:
+            ev = await ws.receive_json()
+            t = ev.get("type")
+            try:
+                page = s["page"]
+                s["driver"], s["last"] = "user", time.time()
+                if t == "click":
+                    await page.mouse.click(float(ev["x"]), float(ev["y"]))
+                elif t == "key":
+                    await page.keyboard.press(str(ev["key"]))
+                elif t == "text":
+                    await page.keyboard.type(str(ev["text"]))
+                elif t == "scroll":
+                    await page.mouse.wheel(0, float(ev.get("dy", 300)))
+                elif t == "nav":
+                    await _act(s, {"action": "open", "url": ev.get("url")}, "user")
+                elif t in ("back", "forward", "reload"):
+                    await _act(s, {"action": t}, "user")
+            except Exception as e:
+                await ws.send_json({"type": "error", "error": str(e)[:200]})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        task.cancel()
+
+
+async def _reaper():
+    while True:
+        await asyncio.sleep(60)
+        for user, s in list(_sessions.items()):
+            if time.time() - s["last"] > IDLE:
+                _sessions.pop(user, None)
+                try:
+                    await s["ctx"].close()       # the profile (logins) stays on disk
+                except Exception:
+                    pass
+
+
+@app.on_event("startup")
+async def _start():
+    asyncio.create_task(_reaper())
